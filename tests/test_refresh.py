@@ -55,6 +55,15 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual([10000, 20000], [r['config']['properties']['contextWindow'] for r in rules])
         self.assertNotIn('supportsPdf', rules[0]['config']['properties']['inputFormat'])
 
+    def test_audio_input_modality_is_preserved(self):
+        data = {'data': [{
+            'id': 'openai/omni', 'context_length': 1000,
+            'architecture': {'input_modalities': ['text', 'audio']},
+        }]}
+        rule = refresh.build_rules(data)[0]
+        self.assertTrue(rule['config']['properties']['inputFormat']['supportsAudio'])
+        self.assertFalse(rule['config']['properties']['inputFormat']['supportsImage'])
+
     def test_offline_preserves_timestamp(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)/'cache.json'
@@ -63,6 +72,27 @@ class RefreshTests(unittest.TestCase):
                 _, stamp = refresh.fetch(offline=True, cache=cache)
             self.assertFalse(network.called)
             self.assertEqual('2026-09-01T00:00:00Z', stamp)
+
+    def test_malformed_metadata_does_not_break_catalog_build(self):
+        data = {'data': [
+            {'id': 'openai/model-malformed', 'top_provider': 'bad', 'architecture': ['text'],
+             'context_length': 12000, 'max_output_tokens': 500},
+        ]}
+        rules = refresh.build_rules(data)
+        self.assertEqual(1, len(rules))
+        self.assertEqual(12000, rules[0]['config']['properties']['contextWindow'])
+        self.assertEqual(500, rules[0]['config']['optionSpecs']['maxOutputTokens']['max'])
+
+    def test_invalid_zcode_snapshot_does_not_replace_output_or_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache, output, zcode = (Path(tmp) / name for name in ('cache.json', 'db.json', 'zcode.json'))
+            cache.write_text(json.dumps({'payload': payload(), 'fetchedAt': '2026-09-01T00:00:00Z'}))
+            output.write_text('{"zcodeSnapshot":[]}', encoding='utf-8')
+            zcode.write_text('{"config":[]}', encoding='utf-8')
+            before = (cache.read_bytes(), output.read_bytes())
+            with self.assertRaises(ValueError):
+                refresh.refresh(offline=True, cache=cache, output=output, zcode=zcode)
+            self.assertEqual(before, (cache.read_bytes(), output.read_bytes()))
 
 if __name__ == '__main__':
     unittest.main()

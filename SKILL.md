@@ -8,20 +8,14 @@ disable-model-invocation: true
 
 官方设置页没有获取按钮。本技能打开一个一次性窗口：选模型用列表，关掉窗口进程就退出，不占后台。
 
-项目已放在：
-
-`E:\fascinating project\zcode-provider-sync`
+以下命令都在本仓库根目录（即 `app.py` 所在目录）执行，不依赖固定盘符或用户名。
 
 ## 打开
 
-桌面快捷方式「获取模型列表」，或双击：
+双击仓库根目录的 `获取模型列表.bat`，或使用桌面快捷方式「获取模型列表」；也可以：
 
-`E:\fascinating project\zcode-provider-sync\获取模型列表.bat`
-
-或：
-
-```bash
-pythonw "E:/fascinating project/zcode-provider-sync/app.py"
+```powershell
+pythonw .\app.py
 ```
 
 不要后台起 HTTP 服务，不要托盘。

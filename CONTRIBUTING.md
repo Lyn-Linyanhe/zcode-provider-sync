@@ -14,6 +14,8 @@
 |---|---|
 | `app.py` | Tkinter 深色界面、供应商表单、模型行、下拉弹层、内置模型库匹配与补全 |
 | `sync.py` | 拉取 /models、配置版本检查与备份读写、模型级连通测试 |
+| `capabilities.py` | 生成最小图片/音频样本，真实探测模型的图片、音频、视频输入能力 |
+| `assets/probe_sample.mp4` | 探测用 320×240 测试视频；来源与校验值见 `assets/README.md` |
 | `tools/refresh_builtin_models.py` | 刷新内置模型快照 `builtin_model_rules.json` |
 
 ## 提 PR 前的验收规矩（重要）

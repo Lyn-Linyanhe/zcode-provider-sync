@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import queue
 import re
 import sys
 import threading
@@ -12,6 +13,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import font as tkfont, messagebox
 
+from capabilities import probe_model_capabilities, summarize_probe
 from sync import (
     API_TYPES,
     DEFAULT_CONFIG,
@@ -26,6 +28,7 @@ from sync import (
     load_config,
     save_provider,
     test_connection,
+    validate_base_url,
 )
 
 try:
@@ -79,6 +82,10 @@ NUM_HEAD_TIP = (
     "最大输出：单次回复最多生成的 token 数。留空 = 不写入、用模型默认。"
 )
 FETCH_TIP = "向服务商拉取可用模型作候选；再在每行「模型 ID」下拉里挑选，选中的才会保存。"
+PROBE_TIP = (
+    "对已添加的模型各发一次最小图片、音频、视频请求，按真实结果自动勾选输入能力。"
+    "首次探测每个模型会消耗少量 token；无法确认的结果不会改写已有勾选。"
+)
 ADD_MODEL_TIP = "手动加一行自己填模型 ID；不拉取列表时用。"
 RELOAD_TIP = "重新读取 ZCode 配置文件；当前窗口里未保存的修改会被覆盖。"
 EMPTY_PROVIDERS_GUIDE = "还没有自定义供应商：点右上角「+ 添加供应商」，填好 Base URL 和 API Key 后获取模型列表。"
@@ -809,12 +816,14 @@ class ModelEditDialog(tk.Toplevel):
         meta_image = bool(meta.get("supportsImage"))
         self.var_image = tk.BooleanVar(value=(row.get("extras") or {}).get("image", meta_image))
         self.var_video = tk.BooleanVar(value=(row.get("extras") or {}).get("video", meta.get("inputVideo")))
+        self.var_audio = tk.BooleanVar(value=(row.get("extras") or {}).get("audio", meta.get("inputAudio")))
         self.var_pdf = tk.BooleanVar(value=(row.get("extras") or {}).get("pdf", meta.get("inputPdf")))
         # C2-3：BooleanVar 必须存实例引用，内联临时参数会被 GC 导致勾选框恒空
         self.var_text = tk.BooleanVar(value=True)
         self._chip(input_row, "文本（始终）", self.var_text, disabled=True)
         self._chip(input_row, "图片", self.var_image)
         self._chip(input_row, "视频", self.var_video)
+        self._chip(input_row, "音频", self.var_audio)
         self._chip(input_row, "PDF", self.var_pdf)
 
         field_label("模型能力")
@@ -836,6 +845,7 @@ class ModelEditDialog(tk.Toplevel):
         self._extras_initial = {
             "image": bool(self.var_image.get()),
             "video": bool(self.var_video.get()),
+            "audio": bool(self.var_audio.get()),
             "pdf": bool(self.var_pdf.get()),
             "structured": bool(self.var_structured.get()),
             "webSearch": bool(self.var_web.get()),
@@ -1136,6 +1146,7 @@ class ModelEditDialog(tk.Toplevel):
         extras = {
             "image": bool(self.var_image.get()),
             "video": bool(self.var_video.get()),
+            "audio": bool(self.var_audio.get()),
             "pdf": bool(self.var_pdf.get()),
             "structured": bool(self.var_structured.get()),
             "webSearch": bool(self.var_web.get()),
@@ -1147,7 +1158,14 @@ class ModelEditDialog(tk.Toplevel):
         if rmap != (self._map_initial or None):
             row["reasoningMap"] = rmap
             row["mapChanged"] = True
-        self.app._sync_default_drop(row, source="checks")
+        model_changed = row.get("info_id") != model_id
+        if model_changed:
+            # 弹窗里换了模型 ID：与行内下拉走同一条补全链。只有本次真正改过的字段
+            # 才标为手动值；未手改的旧模型参数应清空并重新匹配，不能带到新模型上。
+            self.app._fill_row_info(row, notify=False)
+            self.app._schedule_capability_probe(row)
+        else:
+            self.app._sync_default_drop(row, source="checks")
         self.app._update_name_col()
         update_vis = row.get("update_vis_badge")
         if update_vis is not None:
@@ -1175,6 +1193,9 @@ class App(tk.Tk):
         self.closed = False
         self.fetch_gen = 0
         self.fetch_provider = ""  # R4-P1-2：进行中 fetch 的发起供应商快照
+        self.fetch_target = None
+        self.view_gen = 0
+        self.capability_cache: dict[tuple, dict] = {}
         self._status_after = None
         self._clean_form = None
         self._loaded_revision = None
@@ -1421,6 +1442,9 @@ class App(tk.Tk):
         self.fetch_btn = self._ghost_btn(tools, "↓  获取模型列表", self.on_fetch)
         self.fetch_btn.pack(side="right", padx=(0, 8))
         Tooltip(self.fetch_btn, FETCH_TIP, self.fonts)  # R4-P1-9 [U-4]
+        self.probe_btn = self._ghost_btn(tools, "探测输入能力", self.on_probe_rows)
+        self.probe_btn.pack(side="right", padx=(0, 8))
+        Tooltip(self.probe_btn, PROBE_TIP, self.fonts)
 
         table = tk.Frame(right, bg=CARD)
         table.grid(row=3, column=0, sticky="nsew", padx=32, pady=(0, 12))
@@ -1885,7 +1909,9 @@ class App(tk.Tk):
         if not force and not self._confirm_leave():
             return
         Popup.close()
+        self.view_gen += 1
         self.fetch_gen += 1
+        self.fetch_target = None
         self.provider_id.set("")
         self.name_var.set("新供应商")
         self.base_url.set("")
@@ -1906,7 +1932,9 @@ class App(tk.Tk):
         if not force and not self._confirm_leave():
             return
         Popup.close()
+        self.view_gen += 1
         self.fetch_gen += 1
+        self.fetch_target = None
         self.fetching = False
         self.fetch_btn.configure(state="normal", text="↓  获取模型列表")
         item = next((p for p in self.providers if p.get("providerId") == provider_id), None)
@@ -2364,6 +2392,7 @@ class App(tk.Tk):
         self._update_name_col()
         self.show_summary()
         self._fill_row_info(row)
+        self._schedule_capability_probe(row)
 
     def _fill_row_info(self, row: dict, *, notify: bool = True) -> list[str]:
         model_id = row["id"].get().strip()
@@ -2387,6 +2416,7 @@ class App(tk.Tk):
                     row["default"].set(DEFAULT_FOLLOW)
                     row["reasoningMap"] = None
                     row["mapChanged"] = True
+                    row["sources"].pop("reason", None)
                 row["info_id"] = model_id
             for field, key in (("ctx", "contextWindow"), ("max", "maxOutputTokens")):
                 if field in row["touched"] or row[field].get().strip():
@@ -2415,6 +2445,22 @@ class App(tk.Tk):
                         row["sources"]["reason"] = label
                         filled.append("推理等级")
                         break
+            # 目录声明了图片/视频/音频输入能力时，更新行元数据和「视觉」徽章。
+            # 这样编辑弹窗会默认勾选图片，保存时也会写入 inputFormat。
+            caps: dict[str, bool] = {}
+            if catalog.get("supportsImage") and not row["meta"].get("supportsImage"):
+                caps["supportsImage"] = True
+            if catalog.get("supportsVideo") and not row["meta"].get("inputVideo"):
+                caps["inputVideo"] = True
+            if catalog.get("supportsAudio") and not row["meta"].get("inputAudio"):
+                caps["inputAudio"] = True
+            if caps:
+                row["meta"] = {**row["meta"], **caps}
+                if caps.get("supportsImage"):
+                    update_vis = row.get("update_vis_badge")
+                    if update_vis is not None:
+                        update_vis(True)
+                filled.append("输入能力")
             self._sync_default_drop(row, source="load")
         finally:
             row["autofilling"] = False
@@ -2429,6 +2475,8 @@ class App(tk.Tk):
     def _autofill_rows_from_catalog(self) -> None:
         for row in self.rows:
             self._fill_row_info(row, notify=False)
+            if row["id"].get().strip():
+                self._schedule_capability_probe(row)
 
     # ---- 推理等级勾选 / 默认档：只改变量，不写配置 ----
 
@@ -2502,6 +2550,7 @@ class App(tk.Tk):
         else:
             row["default"].set(self._level_label(level, DEFAULT_FOLLOW))
         row["touched"].add("reason")
+        row["sources"]["reason"] = "手动设置"
         self._sync_default_drop(row, source="default")
         ordered = self._ordered_checks(row)
         labels = [REASONING_LABELS.get(item, item) for item in ordered]
@@ -2593,6 +2642,7 @@ class App(tk.Tk):
         def apply_checks() -> None:
             row["checked"] = [level for level, var in vars_by_level.items() if var.get()]
             row["touched"].add("reason")
+            row["sources"]["reason"] = "手动设置"
             self._sync_default_drop(row, source="checks")
             Popup.close()
             labels = [REASONING_LABELS.get(level, level) for level in self._ordered_checks(row)]
@@ -2696,6 +2746,16 @@ class App(tk.Tk):
                 or row["meta"].get("supportsImage")
                 or (row.get("extras") or {}).get("image")
             )
+            supports_video = bool(
+                catalog.get("supportsVideo")
+                or row["meta"].get("inputVideo")
+                or (row.get("extras") or {}).get("video")
+            )
+            supports_audio = bool(
+                catalog.get("supportsAudio")
+                or row["meta"].get("inputAudio")
+                or (row.get("extras") or {}).get("audio")
+            )
             # C2-5：携带改名前 id，sync 侧按它找到旧规则复用（保留 enabled 等）
             orig_id = str(row["meta"].get("id") or "")
             rec = {
@@ -2708,6 +2768,9 @@ class App(tk.Tk):
                 "reasoning": new_values[-1] if new_values else "",
                 "reasoningChanged": changed,
                 "supportsImage": supports_image,
+                "supportsVideo": supports_video,
+                "supportsAudio": supports_audio,
+                "probedCapabilities": row.get("probedCapabilities"),
                 "extras": row.get("extras"),
                 "extrasChanged": bool(row.get("extrasChanged")),
                 "reasoningMap": row.get("reasoningMap"),
@@ -2727,8 +2790,10 @@ class App(tk.Tk):
         base_url = self.base_url.get().strip()
         api_key = self.api_key.get().strip()
         api_type = self.api_type.get().strip()
-        if not base_url:
-            self.flash_status("请先填写 Base URL。", "err")
+        try:
+            base_url = validate_base_url(base_url)
+        except SyncError as exc:
+            self.flash_status(str(exc), "err")
             return
         if not api_key:
             self.flash_status("请先填写 API Key。", "err")
@@ -2739,10 +2804,13 @@ class App(tk.Tk):
         self.fetching = True
         self.fetch_gen += 1
         gen = self.fetch_gen
-        # R4-P1-2 [C-4/A-3]：快照发起时的供应商，返回时校验，防止切走后旧结果污染新供应商
+        # 快照发起时的连接目标；返回时连 Base URL/Key/格式一起校验，
+        # 防止切换供应商或在新建表单里改了配置后仍回写旧请求的结果。
         self.fetch_provider = self.provider_id.get()
+        self.fetch_target = self._provider_target()
         self.fetch_btn.configure(state="disabled", text="正在获取…")
         self.flash_status("正在获取模型列表…", "hold")
+        completion: queue.Queue = queue.Queue(maxsize=1)
 
         def work() -> None:
             outcome = ("err", "内部错误: 未知")
@@ -2753,19 +2821,200 @@ class App(tk.Tk):
                 outcome = ("err", str(exc))
             except Exception as exc:  # noqa: BLE001
                 outcome = ("err", f"内部错误: {exc}")
-            finally:
-                # R4-P1-2 [C-7 连带]：即便 after 编组失败（主线程不在 mainloop），
-                # fetching 也不能永久卡死——复位放 finally。
-                self.fetching = False
-            try:
-                if outcome[0] == "ok":
-                    self.after(0, lambda: self.on_fetch_ok(gen, outcome[1], outcome[2]))
-                else:
-                    self.after(0, lambda: self.on_fetch_err(gen, outcome[1]))
-            except RuntimeError:
-                pass  # 窗口已关/主循环未跑：状态已在 finally 复位，无需回传
+            completion.put(outcome)
 
         threading.Thread(target=work, daemon=True).start()
+
+        def deliver() -> None:
+            # 只在主线程轮询队列，后台线程不直接调用任何 Tk 方法。
+            if self.closed or gen != self.fetch_gen:
+                return
+            try:
+                outcome = completion.get_nowait()
+            except queue.Empty:
+                self.after(40, deliver)
+                return
+            if outcome[0] == "ok":
+                self.on_fetch_ok(gen, outcome[1], outcome[2])
+            else:
+                self.on_fetch_err(gen, outcome[1])
+
+        self.after(40, deliver)
+
+    def _provider_target(self) -> tuple:
+        return (
+            self.provider_id.get(),
+            self.base_url.get().strip(),
+            self.api_key.get().strip(),
+            self.api_type.get().strip(),
+        )
+
+    # ---- 输入能力实测：选中模型后自动发最小图片/音频/视频请求，按结果勾选 ----
+
+    def _effective_extras(self, row: dict) -> dict[str, bool]:
+        """当前行生效的输入/能力勾选：手动编辑优先，否则取已保存配置和目录声明。"""
+        meta = row.get("meta") or {}
+        stored = row.get("extras") or {}
+        model_id = row["id"].get().strip()
+        catalog = next((rec for rec in self.catalog if rec.get("id") == model_id), {})
+        defaults = {
+            "image": bool(meta.get("supportsImage") or catalog.get("supportsImage")),
+            "video": bool(meta.get("inputVideo") or catalog.get("supportsVideo")),
+            "audio": bool(meta.get("inputAudio") or catalog.get("supportsAudio")),
+            "pdf": bool(meta.get("inputPdf")),
+            "structured": bool(meta.get("capStructured")),
+            "webSearch": bool(meta.get("capWebSearch")),
+            "midConv": bool(meta.get("capMidConv")),
+        }
+        return {key: bool(stored.get(key, default)) for key, default in defaults.items()}
+
+    def _apply_capability_probe(self, row: dict, model_id: str, result: dict) -> None:
+        if self.closed or row not in self.rows or row["id"].get().strip() != model_id:
+            return
+        row["probe_results"] = result
+        outcomes = result.get("results") or {}
+        extras = self._effective_extras(row)
+        probed = dict(row.get("probedCapabilities") or {})
+        changed = False
+        for modality in ("image", "video", "audio"):
+            outcome = outcomes.get(modality)
+            if not isinstance(outcome, dict):
+                continue
+            supported = outcome.get("supported")
+            if supported is True or supported is False:
+                extras[modality] = bool(supported)
+                probed[modality] = bool(supported)
+                changed = True
+        if changed:
+            meta = dict(row.get("meta") or {})
+            meta["supportsImage"] = extras["image"]
+            meta["inputVideo"] = extras["video"]
+            meta["inputAudio"] = extras["audio"]
+            row["meta"] = meta
+            row["extras"] = extras
+            row["probedCapabilities"] = probed
+            update_vis = row.get("update_vis_badge")
+            if update_vis is not None:
+                update_vis(extras["image"])
+        summary = summarize_probe(result)
+        if changed:
+            has_supported = any(
+                isinstance(outcomes.get(modality), dict)
+                and outcomes[modality].get("supported") is True
+                for modality in ("image", "video", "audio")
+            )
+            self.flash_status(f"{model_id} · {summary}", "ok" if has_supported else "guide")
+            return
+        reason = ""
+        for modality in ("image", "audio", "video"):
+            outcome = outcomes.get(modality)
+            if isinstance(outcome, dict) and outcome.get("reason"):
+                reason = str(outcome["reason"])
+                break
+        suffix = f"（{reason[:100]}）" if reason else ""
+        self.flash_status(f"{model_id} · 输入能力未能确认：{summary}{suffix}", "guide")
+
+    def _schedule_capability_probe(self, row: dict, *, force: bool = False) -> None:
+        if self.closed or row not in self.rows:
+            return
+        model_id = row["id"].get().strip()
+        if not model_id:
+            return
+        api_type = self.api_type.get().strip()
+        resolved = API_TYPES.get(api_type, api_type)
+        if resolved != "openai-chat-completions":
+            if force:
+                self.flash_status(
+                    "自动输入能力探测目前仅支持 Chat Completions；其他格式请手动勾选。", "guide"
+                )
+            return
+        base_url = self.base_url.get().strip()
+        api_key = self.api_key.get().strip()
+        if not base_url or not api_key:
+            if force:
+                self.flash_status("请先填写 Base URL 和 API Key。", "err")
+            return
+        target = (self.view_gen, *self._provider_target(), model_id)
+        if row.get("probing") and row.get("probe_target") == target:
+            return
+        cache_key = (base_url, api_key, resolved, model_id)
+        cached = self.capability_cache.get(cache_key)
+        if cached is not None and not force:
+            self._apply_capability_probe(row, model_id, cached)
+            return
+        row["probing"] = True
+        row["probe_target"] = target
+        connection_target = target[1:-1]
+        view_gen = self.view_gen
+        if force or not row.get("probe_announced"):
+            row["probe_announced"] = True
+            self.flash_status(f"正在实测 {model_id} 的图片、音频、视频输入能力…", "hold")
+        completion: queue.Queue = queue.Queue(maxsize=1)
+
+        def work() -> None:
+            try:
+                outcome = probe_model_capabilities(base_url, api_key, resolved, model_id)
+            except SyncError as exc:
+                outcome = {"ok": False, "model": model_id, "error": str(exc), "results": {}}
+            except Exception as exc:  # noqa: BLE001
+                outcome = {
+                    "ok": False, "model": model_id, "error": f"内部错误: {exc}", "results": {},
+                }
+            completion.put(outcome)
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def deliver() -> None:
+            if self.closed or view_gen != self.view_gen:
+                return
+            try:
+                result = completion.get_nowait()
+            except queue.Empty:
+                self.after(60, deliver)
+                return
+            row["probing"] = False
+            row["probe_target"] = None
+            if row not in self.rows:
+                return
+            try:
+                if not row["frame"].winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            if row["id"].get().strip() != model_id or self._provider_target() != connection_target:
+                return
+            if not result.get("ok"):
+                row["probe_results"] = result
+                self.flash_status(
+                    f"{model_id} · 输入能力探测失败：{str(result.get('error') or '未知错误')[:160]}",
+                    "err",
+                )
+                return
+            self.capability_cache[cache_key] = result
+            self._apply_capability_probe(row, model_id, result)
+
+        self.after(60, deliver)
+
+    def on_probe_rows(self) -> None:
+        if self.fetching:
+            self.flash_status("正在获取模型列表，请稍后再探测输入能力。", "guide")
+            return
+        rows = [row for row in self.rows if row["id"].get().strip()]
+        if not rows:
+            self.flash_status("还没有已填写的模型，先在模型 ID 下拉里选一个。", "err")
+            return
+        resolved = API_TYPES.get(self.api_type.get().strip(), self.api_type.get().strip())
+        if resolved != "openai-chat-completions":
+            self.flash_status(
+                "自动输入能力探测目前仅支持 Chat Completions；其他格式请手动勾选。", "guide"
+            )
+            return
+        if not self.base_url.get().strip() or not self.api_key.get().strip():
+            self.flash_status("请先填写 Base URL 和 API Key。", "err")
+            return
+        for row in rows:
+            self._schedule_capability_probe(row, force=True)
+        self.flash_status(f"正在实测 {len(rows)} 个模型的图片、音频、视频输入能力…", "hold")
 
     # ---- R4-P0-1：模型级测试——每行「测试」按钮用该行模型 ID 发一次最小真实请求 ----
 
@@ -2775,6 +3024,7 @@ class App(tk.Tk):
 
     def on_test_row(self, row: dict) -> None:
         if self.fetching:
+            self.flash_status("正在获取模型列表，请稍后再测试。", "guide")
             return
         Popup.close()
         model_id = row["id"].get().strip()
@@ -2791,8 +3041,10 @@ class App(tk.Tk):
         base_url = self.base_url.get().strip()
         api_key = self.api_key.get().strip()
         api_type = self.api_type.get().strip()
-        # C2-7：快照发起时的供应商，回调时校验——测试期间切走不误报到新供应商页面
+        # 表单/行配置也可能在等待期间变化，因此把连接目标和视图代次一并快照。
         test_provider = self.provider_id.get()
+        test_target = (self.view_gen, *self._provider_target(), model_id)
+        completion: queue.Queue = queue.Queue(maxsize=1)
         self.flash_status(f"正在测试连接：{model_id}…", "hold")
 
         def work() -> None:
@@ -2814,14 +3066,25 @@ class App(tk.Tk):
                     "elapsed": 0.0,
                     "reason": f"内部错误: {exc}",
                 }
-            try:
-                self.after(0, lambda: self.on_test_row_done(row, model_id, result, test_provider))
-            except RuntimeError:
-                pass  # 窗口已关/主循环未跑：线程为 daemon，静默退出
+            completion.put(result)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def on_test_row_done(self, row: dict, model_id: str, result: dict, provider: str = "") -> None:
+        def deliver() -> None:
+            if self.closed or test_target[0] != self.view_gen:
+                return
+            try:
+                result = completion.get_nowait()
+            except queue.Empty:
+                self.after(40, deliver)
+                return
+            self.on_test_row_done(row, model_id, result, test_provider, test_target)
+
+        self.after(40, deliver)
+
+    def on_test_row_done(
+        self, row: dict, model_id: str, result: dict, provider: str = "", target: tuple | None = None
+    ) -> None:
         if self.closed:
             return
         # 行可能在测试进行中被删除（D5 场景）：按钮恢复失败可容忍，状态照常反馈
@@ -2837,8 +3100,10 @@ class App(tk.Tk):
                 return
         except tk.TclError:
             return
-        if provider and provider != self.provider_id.get():
-            # C2-7：供应商已切换——只恢复图标，结果不再打扰当前供应商的页面
+        if target is not None:
+            if target != (self.view_gen, *self._provider_target(), model_id):
+                return
+        elif provider and provider != self.provider_id.get():
             return
         elapsed = float(result.get("elapsed") or 0.0)
         reason = str(result.get("reason") or "")
@@ -2851,13 +3116,17 @@ class App(tk.Tk):
     def alive(self, gen: int) -> bool:
         return not self.closed and gen == self.fetch_gen and self.winfo_exists()
 
+    def _fetch_target_matches(self) -> bool:
+        if getattr(self, "fetch_target", None) is not None:
+            return self.fetch_target == self._provider_target()
+        return self.provider_id.get() == getattr(self, "fetch_provider", None)
+
     def on_fetch_ok(self, gen: int, source: str, records: list[dict]) -> None:
         if not self.alive(gen):
             return
         try:
-            # R4-P1-2 [C-4/A-3]：发起时快照的供应商 ≠ 当前供应商 → 结果丢弃，零污染
-            if self.provider_id.get() != getattr(self, "fetch_provider", None):
-                self.flash_status("供应商已切换，本次获取结果已丢弃。", "guide")
+            if not self._fetch_target_matches():
+                self.flash_status("供应商配置已变更，本次获取结果已丢弃。", "guide")
                 return
             self.catalog = records
             self.catalog_ids = [rec["id"] for rec in records]
@@ -2885,8 +3154,8 @@ class App(tk.Tk):
         if not self.alive(gen):
             return
         try:
-            if self.provider_id.get() != getattr(self, "fetch_provider", None):
-                # 已切换供应商：旧获取的错误不再打扰新供应商（按钮仍需复位）
+            if not self._fetch_target_matches():
+                # 当前表单已变更：旧获取的错误不再打扰新配置（按钮仍需复位）
                 return
             self.flash_status(message.replace("\n", "；"), "err")
         finally:
