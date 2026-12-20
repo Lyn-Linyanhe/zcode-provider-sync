@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,9 @@ class UITests(unittest.TestCase):
         self.path.write_text(json.dumps(data), encoding='utf-8')
         self.patch = patch.object(app, 'DEFAULT_CONFIG', self.path)
         self.patch.start()
+        self._real_schedule_probe = app.App._schedule_capability_probe
+        self.schedule_patch = patch.object(app.App, '_schedule_capability_probe', return_value=None)
+        self.schedule_patch.start()
         self.root = app.App()
         self.root.update()
         self.errors = []
@@ -32,6 +36,7 @@ class UITests(unittest.TestCase):
     def tearDown(self):
         app.Popup.close()
         self.root.destroy()
+        self.schedule_patch.stop()
         self.patch.stop()
         self.tmp.cleanup()
         self.assertEqual([], self.errors)
@@ -187,6 +192,171 @@ class UITests(unittest.TestCase):
         dialog.ctx_entry.insert(0, '888')
         dialog.destroy()
         self.assertEqual('', row['ctx'].get())
+
+    def test_dialog_model_change_refills_untouched_auto_fields(self):
+        row = self.root.rows[0]
+        self.root.catalog = [
+            {'id': 'a', 'contextWindow': 1111, 'maxOutputTokens': 111},
+            {'id': 'fresh-b', 'contextWindow': 2000, 'maxOutputTokens': 200,
+             'reasoningValues': ['low', 'high']},
+        ]
+        self.root._fill_row_info(row, notify=False)
+        self.assertEqual('1111', row['ctx'].get())
+        self.assertEqual('111', row['max'].get())
+        self.assertEqual(['custom', 'high'], row['checked'])
+        dialog = app.ModelEditDialog(self.root, row)
+        dialog.id_entry.delete(0, 'end')
+        dialog.id_entry.insert(0, 'fresh-b')
+        dialog._save()
+        self.root.update()
+        self.assertEqual('fresh-b', row['id'].get())
+        self.assertEqual('2000', row['ctx'].get())
+        self.assertEqual('200', row['max'].get())
+        self.assertEqual(['low', 'high'], row['checked'])
+        self.assertIsNone(row.get('reasoningMap'))
+        self.assertTrue(row.get('mapChanged'))
+
+    def test_dialog_model_change_keeps_manual_clear(self):
+        row = self.root.rows[0]
+        self.root.catalog = [
+            {'id': 'a', 'contextWindow': 1111, 'maxOutputTokens': 111},
+            {'id': 'fresh-b', 'contextWindow': 2000, 'maxOutputTokens': 200,
+             'reasoningValues': ['low', 'high']},
+        ]
+        self.root._fill_row_info(row, notify=False)
+        self.assertEqual('1111', row['ctx'].get())
+        dialog = app.ModelEditDialog(self.root, row)
+        dialog.id_entry.delete(0, 'end')
+        dialog.id_entry.insert(0, 'fresh-b')
+        dialog.ctx_entry.delete(0, 'end')
+        dialog._save()
+        self.root.update()
+        self.assertEqual('', row['ctx'].get())
+        self.assertEqual('200', row['max'].get())
+        self.assertEqual(['low', 'high'], row['checked'])
+
+    def test_stale_reasoning_source_is_removed_on_model_change(self):
+        row = self.root.rows[0]
+        row['checked'] = []
+        row['touched'].discard('reason')
+        self.root.catalog = [{'id': 'a', 'reasoningValues': ['low', 'high']}]
+        self.root._fill_row_info(row, notify=False)
+        self.assertIn('reason', row['sources'])
+        self.root.catalog = [{'id': 'fresh-x'}]
+        row['id'].set('fresh-x')
+        self.root._fill_row_info(row, notify=False)
+        self.assertEqual([], row['checked'])
+        self.assertNotIn('reason', row['sources'])
+
+    def test_catalog_image_capability_updates_meta_and_badge(self):
+        row = self.root.rows[0]
+        self.root.catalog = [{'id': 'a', 'supportsImage': True, 'supportsVideo': True}]
+        self.root._fill_row_info(row, notify=False)
+        self.assertTrue(row['meta']['supportsImage'])
+        self.assertTrue(row['meta']['inputVideo'])
+        self.assertTrue(row['vis_badge'].winfo_manager())
+
+    def test_collected_models_includes_catalog_video(self):
+        row = self.root.rows[0]
+        self.root.catalog = [{'id': 'a', 'supportsVideo': True}]
+        self.assertTrue(self.root.collected_models()[0]['supportsVideo'])
+
+    def test_probe_results_update_extras_dialog_and_saved_config(self):
+        row = self.root.rows[0]
+        self.root.catalog = [{'id': 'a', 'supportsImage': True, 'supportsVideo': True,
+                              'supportsAudio': True}]
+        self.root._fill_row_info(row, notify=False)
+        result = {'ok': True, 'results': {
+            'image': {'supported': True, 'reason': 'ok'},
+            'video': {'supported': True, 'reason': 'ok'},
+            'audio': {'supported': False, 'reason': 'Unsupported audio.'},
+        }}
+        self.root._apply_capability_probe(row, 'a', result)
+        self.assertEqual({'image': True, 'video': True, 'audio': False, 'pdf': False,
+                          'structured': False, 'webSearch': False, 'midConv': False},
+                         row['extras'])
+        self.assertFalse(row.get('extrasChanged'))
+        self.assertEqual({'image': True, 'video': True, 'audio': False},
+                         row['probedCapabilities'])
+        self.assertFalse(row['meta']['inputAudio'])
+        dialog = app.ModelEditDialog(self.root, row)
+        self.assertTrue(dialog.var_image.get())
+        self.assertTrue(dialog.var_video.get())
+        self.assertFalse(dialog.var_audio.get())
+        dialog.destroy()
+        self.assertTrue(self.root.on_save())
+        rule = sync.model_rules(sync.load_config(self.path))[0]
+        fmt = rule['config']['properties']['inputFormat']
+        self.assertTrue(fmt['supportsImage'])
+        self.assertTrue(fmt['supportsVideo'])
+        self.assertFalse(fmt['supportsAudio'])
+
+    def test_model_pick_triggers_capability_probe(self):
+        row = self.root.rows[0]
+        self.root.on_model_picked(row)
+        self.root._schedule_capability_probe.assert_called_once_with(row)
+
+    def test_probe_worker_result_is_delivered_and_cached(self):
+        row = self.root.rows[0]
+        result = {'ok': True, 'results': {
+            'image': {'supported': True, 'reason': 'ok'},
+            'video': {'supported': True, 'reason': 'ok'},
+            'audio': {'supported': False, 'reason': 'Unsupported audio.'},
+        }}
+        with patch.object(app, 'probe_model_capabilities', return_value=result) as probe:
+            self._real_schedule_probe(self.root, row)
+            self.assertTrue(row['probing'])
+            deadline = time.monotonic() + 3
+            while row.get('probing') and time.monotonic() < deadline:
+                self.root.update()
+                time.sleep(0.01)
+            self.assertFalse(row['probing'])
+            self.assertEqual(1, probe.call_count)
+            self.assertTrue(row['extras']['image'])
+            self.assertTrue(row['extras']['video'])
+            self.assertFalse(row['extras']['audio'])
+            self._real_schedule_probe(self.root, row)
+            self.assertEqual(1, probe.call_count)
+
+    def test_fetch_worker_result_is_delivered_on_main_thread(self):
+        with patch.object(app, 'fetch_models',
+                          return_value=('https://example.invalid/models',
+                                        [{'id': 'remote-a', 'contextWindow': 4096}])):
+            self.root.on_fetch()
+            self.assertTrue(self.root.fetching)
+            deadline = time.monotonic() + 3
+            while self.root.fetching and time.monotonic() < deadline:
+                self.root.update()
+                time.sleep(0.01)
+        self.assertFalse(self.root.fetching)
+        self.assertEqual(['remote-a'], self.root.catalog_ids)
+        self.assertEqual(4096, self.root.catalog[0]['contextWindow'])
+
+    def test_fetch_result_discarded_if_form_changed_while_waiting(self):
+        gen = self.root.fetch_gen + 1
+        self.root.fetch_gen = gen
+        self.root.fetching = True
+        self.root.fetch_provider = self.root.provider_id.get()
+        self.root.fetch_target = self.root._provider_target()
+        self.root.base_url.set('https://changed.invalid')
+        self.root.on_fetch_ok(gen, 'https://example.invalid/models', [{'id': 'stale'}])
+        self.assertFalse(self.root.fetching)
+        self.assertEqual([], self.root.catalog)
+        self.assertIn('已变更', self.root.status.get())
+        self.assertEqual('normal', str(self.root.fetch_btn.cget('state')))
+
+    def test_test_result_discarded_if_form_changed_while_waiting(self):
+        row = self.root.rows[0]
+        btn = row['test_btn']
+        btn.set_enabled(False)
+        target = (self.root.view_gen, *self.root._provider_target(), 'a')
+        self.root.base_url.set('https://changed.invalid')
+        with patch.object(self.root, 'flash_status') as flash:
+            self.root.on_test_row_done(
+                row, 'a', {'ok': True, 'elapsed': 0.1, 'reason': '正常'}, 'p', target
+            )
+        self.assertFalse(flash.called)
+        self.assertTrue(btn.enabled)
 
 
 if __name__ == '__main__':

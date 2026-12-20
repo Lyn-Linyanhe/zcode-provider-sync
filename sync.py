@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import http.client
 import json
+import math
 from contextlib import contextmanager
 import os
 import re
@@ -73,6 +75,59 @@ class SyncError(Exception):
     pass
 
 
+def validate_base_url(value: str) -> str:
+    """只接受带主机名的 http/https 地址，避免无协议 URL 和非网络处理器。"""
+    text = str(value or "").strip()
+    if not text:
+        raise SyncError("请先填写 Base URL")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise SyncError("Base URL 不能包含空白或控制字符")
+    try:
+        parts = urllib.parse.urlsplit(text)
+        parts.port  # 访问属性时才会校验端口是否合法
+    except ValueError as exc:
+        raise SyncError("Base URL 格式不正确，请检查协议、主机名和端口") from exc
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        raise SyncError("Base URL 需以 http:// 或 https:// 开头，并包含主机名")
+    if parts.username is not None or parts.password is not None:
+        raise SyncError("Base URL 不要包含用户名或密码，请把凭据填到 API Key")
+    return text
+
+
+def validate_api_key(value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        raise SyncError("请先填写 API Key")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise SyncError("API Key 不能包含换行或控制字符")
+    try:
+        text.encode("latin-1")
+    except UnicodeEncodeError as exc:
+        raise SyncError("API Key 含有无法放入 HTTP 请求头的字符") from exc
+    return text
+
+
+def _positive_int_value(value: Any) -> int | None:
+    """把接口返回的 token 数归一为正整数；排除 bool、NaN、无穷和负值。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer() and value > 0:
+            return int(value)
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isascii() and text.isdigit():
+            try:
+                number = int(text)
+            except ValueError:
+                return None
+            return number if number > 0 else None
+    return None
+
+
 def config_revision(data: dict) -> str:
     raw = json.dumps(data, sort_keys=True, ensure_ascii=False, allow_nan=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -89,11 +144,25 @@ def validate_model_id(value: str) -> str:
 
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
-        def origin(parts):
-            return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
-        if origin(old) != origin(new):
-            raise SyncError("已拒绝跨源或协议降级重定向，避免向其他地址发送 API Key")
+        try:
+            old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+
+            def origin(parts):
+                scheme = parts.scheme.lower()
+                return (
+                    scheme,
+                    (parts.hostname or "").lower(),
+                    parts.port or (443 if scheme == "https" else 80),
+                )
+
+            same_origin = origin(old) == origin(new)
+            new_has_credentials = new.username is not None or new.password is not None
+        except ValueError as exc:
+            raise SyncError("重定向地址格式异常，已拒绝") from exc
+        if not same_origin or new_has_credentials:
+            raise SyncError("已拒绝跨源、协议降级或携带凭据的重定向，避免向其他地址发送 API Key")
+        if req.get_method() not in {"GET", "HEAD"}:
+            raise SyncError("已拒绝 POST 请求重定向，请把 Base URL 改成最终接口地址")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -106,6 +175,8 @@ def safe_url(url: str) -> str:
 
 
 def _open_request(req, timeout):
+    if req.type not in {"http", "https"}:
+        raise SyncError("只支持 http:// 或 https:// 地址")
     proxies = urllib.request.getproxies()
     proxy_url = proxies.get(req.type, "")
     proxy_host = urllib.parse.urlsplit(
@@ -143,7 +214,11 @@ def _open_request(req, timeout):
 def _config_lock(path: Path):
     # 同一工具的并发保存使用 OS 文件锁；ZCode 不使用此锁，另做磁盘版本检查。
     lock_path = path.with_name(path.name + ".sync-lock")
-    with lock_path.open("a+b") as handle:
+    try:
+        handle = lock_path.open("a+b")
+    except OSError as exc:
+        raise SyncError("无法创建保存锁文件，请检查配置目录权限") from exc
+    with handle:
         if handle.tell() == 0:
             handle.write(b"0")
             handle.flush()
@@ -387,6 +462,8 @@ def provider_rules(data: dict[str, Any]) -> list[dict[str, Any]]:
     rules = bucket.get("providerRules")
     if not isinstance(rules, list):
         raise SyncError(_read_err("缺少 providerConfigRules.providerRules"))
+    if any(not isinstance(rule, dict) for rule in rules):
+        raise SyncError(_read_err("providerConfigRules.providerRules 含非对象项"))
     return rules
 
 
@@ -396,6 +473,8 @@ def model_rules(data: dict[str, Any]) -> list[dict[str, Any]]:
     rules = bucket.get("providerModelRules")
     if not isinstance(rules, list):
         raise SyncError(_read_err("缺少 modelConfigRules.providerModelRules"))
+    if any(not isinstance(rule, dict) for rule in rules):
+        raise SyncError(_read_err("modelConfigRules.providerModelRules 含非对象项"))
     return rules
 
 
@@ -428,6 +507,7 @@ def model_detail(data: dict[str, Any], provider_id: str, model_id: str) -> dict[
         "maxOutputTokens": None,
         "supportsImage": False,
         "inputVideo": False,
+        "inputAudio": False,
         "inputPdf": False,
         "capStructured": False,
         "capWebSearch": False,
@@ -437,20 +517,21 @@ def model_detail(data: dict[str, Any], provider_id: str, model_id: str) -> dict[
     for rule in model_rules(data):
         if rule.get("providerId") != provider_id or rule.get("modelId") != model_id:
             continue
-        cfg = rule.get("config") or {}
-        props = cfg.get("properties") or {}
+        cfg = _dict_or_none(rule.get("config"))
+        props = _dict_or_none(cfg.get("properties"))
         detail["contextWindow"] = props.get("contextWindow")
-        fmt = props.get("inputFormat") or {}
+        fmt = _dict_or_none(props.get("inputFormat"))
         detail["supportsImage"] = bool(fmt.get("supportsImage"))
         detail["inputVideo"] = bool(fmt.get("supportsVideo"))
+        detail["inputAudio"] = bool(fmt.get("supportsAudio"))
         detail["inputPdf"] = bool(fmt.get("supportsPdf"))
         detail["capStructured"] = bool(props.get("supportsJsonSchemaOutput"))
         detail["capWebSearch"] = bool(props.get("supportsNativeWebSearch"))
         detail["capMidConv"] = bool(props.get("supportsMidConversationSystem"))
         if cfg.get("enabled") is False:
             detail["enabled"] = False
-        option_specs = cfg.get("optionSpecs") or {}
-        specs = option_specs.get("reasoningLevel") or {}
+        option_specs = _dict_or_none(cfg.get("optionSpecs"))
+        specs = _dict_or_none(option_specs.get("reasoningLevel"))
         values = specs.get("values")
         if isinstance(values, list) and values:
             detail["reasoningValues"] = [str(v) for v in values]
@@ -465,19 +546,26 @@ def model_detail(data: dict[str, Any], provider_id: str, model_id: str) -> dict[
             detail["reasoningMap"] = rmap
         elif isinstance(rmap, dict) and rmap:
             detail["reasoningMap"] = rmap
-        max_spec = option_specs.get("maxOutputTokens") or {}
-        if isinstance(max_spec.get("max"), (int, float)) and max_spec["max"] > 0:
-            detail["maxOutputTokens"] = int(max_spec["max"])
+        max_spec = _dict_or_none(option_specs.get("maxOutputTokens"))
+        max_value = _positive_int_value(max_spec.get("max"))
+        if max_value is not None:
+            detail["maxOutputTokens"] = max_value
         break
     return detail
 
 
 def provider_summary(rule: dict[str, Any], data: dict[str, Any], *, include_key: bool = False) -> dict[str, Any]:
-    cfg = rule.get("config") or {}
-    api = cfg.get("api") or {}
-    access = cfg.get("access") or {}
-    model_ids = list(cfg.get("personalModelIds") or cfg.get("modelOrder") or [])
-    api_key = access.get("apiKey") or ""
+    cfg = _dict_or_none(rule.get("config"))
+    api = _dict_or_none(cfg.get("api"))
+    access = _dict_or_none(cfg.get("access"))
+    raw_ids = cfg.get("personalModelIds") or cfg.get("modelOrder") or []
+    model_ids = (
+        [model_id for model_id in raw_ids if isinstance(model_id, str) and model_id]
+        if isinstance(raw_ids, list)
+        else []
+    )
+    raw_key = access.get("apiKey")
+    api_key = raw_key if isinstance(raw_key, str) else ""
     provider_id = str(rule.get("providerId") or "")
     summary = {
         "providerId": provider_id,
@@ -544,7 +632,7 @@ def _base_path(base: str) -> str:
 
 
 def candidate_model_urls(base_url: str) -> list[str]:
-    base = base_url.rstrip("/")
+    base = validate_base_url(base_url).rstrip("/")
     # /v1 判定只看 path 段（R4-P1-10：带 ?key= 时不再误判）
     base_path = _base_path(base)
     urls = [join_url(base, "models")]
@@ -560,6 +648,7 @@ def candidate_model_urls(base_url: str) -> list[str]:
 
 
 def build_headers(api_type: str, api_key: str) -> dict[str, str]:
+    api_key = validate_api_key(api_key)
     headers = {
         "Accept": "application/json",
         "User-Agent": "zcode-provider-sync/1.2",
@@ -583,7 +672,7 @@ def http_get_json(url: str, headers: dict[str, str], *, timeout: float = REQUEST
     except urllib.error.HTTPError as exc:
         exc.close()
         return exc.code, None, ""  # 不显示服务器回显，防止错误正文包含凭据
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         reason = getattr(exc, "reason", exc)
         if isinstance(reason, ssl.SSLCertVerificationError):
             raise SyncError("TLS 证书验证失败（未重试，请检查证书链）") from exc
@@ -594,6 +683,27 @@ def http_get_json(url: str, headers: dict[str, str], *, timeout: float = REQUEST
         return status, json.loads(raw.decode("utf-8")), ""
     except (ValueError, UnicodeDecodeError):
         return status, None, "响应不是合法 JSON"
+
+
+def _modality_names(value: Any) -> set[str]:
+    """归一化 input_modalities：兼容字符串、字符串数组和 {type/name} 对象数组。"""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return set()
+    names: set[str] = set()
+    for entry in value:
+        if isinstance(entry, str):
+            text = entry.strip().lower()
+            if text:
+                names.add(text)
+        elif isinstance(entry, dict):
+            for key in ("type", "modality", "modality_type", "name"):
+                item = entry.get(key)
+                if isinstance(item, str) and item.strip():
+                    names.add(item.strip().lower())
+                    break
+    return names
 
 
 def extract_model_records(payload: Any) -> list[dict[str, Any]]:
@@ -614,42 +724,105 @@ def extract_model_records(payload: Any) -> list[dict[str, Any]]:
         items = []
 
     records: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+
+    def add_record(record: dict[str, Any]) -> None:
+        model_id = record["id"]
+        existing = by_id.get(model_id)
+        if existing is None:
+            by_id[model_id] = record
+            records.append(record)
+            return
+        # 同一模型重复出现时只合并仍缺的元数据，避免下拉候选出现重复项。
+        for key in (
+            "contextWindow", "maxOutputTokens", "supportsImage", "supportsVideo", "supportsAudio",
+        ):
+            if key in record and key not in existing:
+                existing[key] = record[key]
+
     for item in items:
         if isinstance(item, str):
-            model_id = item.strip()
+            try:
+                model_id = validate_model_id(item)
+            except SyncError:
+                continue
             if model_id:
-                records.append({"id": model_id})
+                add_record({"id": model_id})
             continue
         if not isinstance(item, dict):
             continue
         model_id = item.get("id") or item.get("name") or item.get("model")
         if not isinstance(model_id, str) or not model_id.strip():
             continue
-        rec: dict[str, Any] = {"id": model_id.strip()}
-        ctx = (
-            item.get("context_length")
-            or item.get("context_window")
-            or item.get("max_context_length")
-            or (item.get("top_provider") or {}).get("context_length")
+        try:
+            model_id = validate_model_id(model_id)
+        except SyncError:
+            continue
+        if not model_id:
+            continue
+        rec: dict[str, Any] = {"id": model_id}
+        top_provider = item.get("top_provider")
+        if not isinstance(top_provider, dict):
+            top_provider = {}
+        ctx = None
+        for candidate in (
+            item.get("context_length"),
+            item.get("context_window"),
+            item.get("max_context_length"),
+            top_provider.get("context_length"),
+        ):
+            ctx = _positive_int_value(candidate)
+            if ctx is not None:
+                break
+        if ctx is not None:
+            rec["contextWindow"] = ctx
+        max_output = None
+        for candidate in (
+            item.get("max_output_tokens"),
+            item.get("maxOutputTokens"),
+            item.get("max_completion_tokens"),
+            top_provider.get("max_completion_tokens"),
+            top_provider.get("max_output_tokens"),
+        ):
+            max_output = _positive_int_value(candidate)
+            if max_output is not None:
+                break
+        if max_output is not None:
+            rec["maxOutputTokens"] = max_output
+        architecture = item.get("architecture")
+        if not isinstance(architecture, dict):
+            architecture = {}
+        # OpenRouter 把能力放在 architecture.input_modalities；LongCat 等网关
+        # 直接放在顶层 input_modalities。两边都读，否则图片/视频能力会被漏掉。
+        modalities = (
+            architecture.get("input_modalities")
+            or architecture.get("modality")
+            or item.get("input_modalities")
+            or item.get("modality")
+            or item.get("modalities")
         )
-        if isinstance(ctx, (int, float)) and ctx > 0:
-            rec["contextWindow"] = int(ctx)
-        architecture = item.get("architecture") or {}
-        modalities = architecture.get("input_modalities") or architecture.get("modality")
-        supports_image = False
-        if isinstance(modalities, list):
-            supports_image = any(str(m).lower() in {"image", "vision"} for m in modalities)
-        elif isinstance(modalities, str):
-            supports_image = "image" in modalities.lower()
+        names = _modality_names(modalities)
+        supports_image = bool(names & {"image", "images", "vision", "img"})
+        supports_video = bool(names & {"video", "videos"})
+        supports_audio = bool(names & {"audio", "audios", "voice"})
         if item.get("supports_image") is True:
             supports_image = True
+        if item.get("supports_video") is True:
+            supports_video = True
+        if item.get("supports_audio") is True:
+            supports_audio = True
         if supports_image:
             rec["supportsImage"] = True
-        records.append(rec)
+        if supports_video:
+            rec["supportsVideo"] = True
+        if supports_audio:
+            rec["supportsAudio"] = True
+        add_record(rec)
     return records
 
 
 def fetch_models(base_url: str, api_key: str, api_type: str) -> tuple[str, list[dict[str, Any]]]:
+    base_url = validate_base_url(base_url)
     headers = build_headers(API_TYPES.get(api_type, api_type), api_key)
     urls = candidate_model_urls(base_url)
     pending = list(urls)
@@ -704,7 +877,6 @@ def _post_json(
         "Content-Type": "application/json",
     }
     req = urllib.request.Request(url, data=raw, headers=req_headers, method="POST")
-    context = ssl.create_default_context()
     try:
         with _open_request(req, timeout) as resp:
             # R4-P0-1：200 时需解析应答结构，读足量字节（错误分支只需前 400 字符做摘录）。
@@ -726,6 +898,8 @@ def _http_fail_reason(code: int) -> str:
         return f"HTTP {code}，Key 无效或未授权"
     if code == 404:
         return f"HTTP {code}，端点不存在，检查 Base URL"
+    if code == 429:
+        return f"HTTP {code}，请求频率受限，请稍后重试"
     if 500 <= code <= 599:
         return f"HTTP {code}，服务端错误"
     return f"HTTP {code}，请求被拒绝"
@@ -780,19 +954,24 @@ def test_connection(
             "reason": reason,
         }
 
-    base_url = (base_url or "").strip()
-    api_key = (api_key or "").strip()
-    model_id = (model_id or "").strip()
-    if not base_url:
-        return result(False, reason="请先填写 Base URL")
-    if not api_key:
-        return result(False, reason="请先填写 API Key")
+    try:
+        base_url = validate_base_url(base_url)
+        api_key = validate_api_key(api_key)
+    except SyncError as exc:
+        return result(False, reason=str(exc))
+    try:
+        model_id = validate_model_id(model_id or "")
+    except SyncError as exc:
+        return result(False, reason=str(exc))
     if not model_id:
         return result(False, reason="请先添加模型")
     if api_type not in API_TYPES.values() and api_type not in API_TYPES:
         return result(False, reason="请选择 API 格式")
     resolved = API_TYPES.get(api_type, api_type)
-    headers = build_headers(resolved, api_key)
+    try:
+        headers = build_headers(resolved, api_key)
+    except SyncError as exc:
+        return result(False, reason=str(exc))
 
     base = base_url.rstrip("/")
     ends_v1 = _base_path(base).endswith("/v1")
@@ -832,7 +1011,7 @@ def test_connection(
             return "网络不通或代理拦截"
         return "网络不通或代理拦截"
 
-    http_error: tuple[int, str] | None = None
+    http_errors: list[tuple[int, str]] = []
     network = ""
     last_endpoint = ""
     for suffix in suffixes:
@@ -848,7 +1027,7 @@ def test_connection(
         except urllib.error.URLError as exc:
             network = network_reason(exc)
             continue
-        except OSError:
+        except (OSError, http.client.HTTPException):
             network = "网络不通或代理拦截"
             continue
         if 200 <= status < 300:
@@ -859,10 +1038,13 @@ def test_connection(
             if _looks_answered(payload_json, answer_keys):
                 return result(True, code=status, endpoint=url, reason="正常")
             return result(False, code=status, endpoint=url, reason="响应结构异常")
-        if http_error is None:
-            http_error = (status, url)
-    if http_error is not None:
-        code, url = http_error
+        http_errors.append((status, url))
+    if http_errors:
+        # 回退地址可能先得到 404；优先展示另一个地址返回的鉴权/限流/服务端错误。
+        code, url = next(
+            ((item_code, item_url) for item_code, item_url in http_errors if item_code != 404),
+            http_errors[0],
+        )
         return result(False, code=code, endpoint=url, reason=_http_fail_reason(code))
     return result(False, endpoint=last_endpoint, reason=network or "网络不通或代理拦截")
 
@@ -898,16 +1080,23 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
+def _dict_field(parent: dict[str, Any], key: str, label: str) -> dict[str, Any]:
+    value = parent.get(key)
+    if value is None:
+        value = {}
+        parent[key] = value
+    elif not isinstance(value, dict):
+        raise SyncError(f"{label}结构异常，未保存")
+    return value
+
+
 def _upsert_model_rule(rules: list[dict[str, Any]], provider_id: str, rec: dict[str, Any]) -> None:
     model_id = rec["id"]
     context_raw = rec.get("contextWindow")
-    context = context_raw
-    if context not in (None, ""):
-        try:
-            context = int(context)
-        except (TypeError, ValueError) as exc:
-            raise SyncError("上下文窗口必须是正整数") from exc
-        if context <= 0:
+    context = None
+    if context_raw not in (None, ""):
+        context = _positive_int_value(context_raw)
+        if context is None:
             raise SyncError("上下文窗口必须是正整数")
 
     if rec.get("reasoningChanged"):
@@ -919,6 +1108,10 @@ def _upsert_model_rule(rules: list[dict[str, Any]], provider_id: str, rec: dict[
             reasoning_values = values_from_reasoning(str(rec.get("reasoning") or ""))
     else:
         reasoning_values = rec.get("reasoningValues")
+    if reasoning_values:
+        if not isinstance(reasoning_values, (list, tuple)):
+            raise SyncError("推理等级需为列表")
+        reasoning_values = [str(value) for value in reasoning_values]
 
     found = None
     for rule in rules:
@@ -929,16 +1122,41 @@ def _upsert_model_rule(rules: list[dict[str, Any]], provider_id: str, rec: dict[
         found = {"modelId": model_id, "config": {}, "providerId": provider_id}
         rules.append(found)
 
-    cfg = found.setdefault("config", {})
-    props = cfg.setdefault("properties", {})
+    label = f"模型规则 {model_id} 的 "
+    cfg = _dict_field(found, "config", label + "config ")
+    props = _dict_field(cfg, "properties", label + "properties ")
     # 未填写/未改动的上下文不创建显式覆盖，避免把 ZCode 内置的 1M 等继承值降成 128K。
     if context not in (None, ""):
-        props["contextWindow"] = int(context)
+        props["contextWindow"] = context
     elif rec.get("contextChanged") and "contextWindow" in props:
         props.pop("contextWindow", None)
+    probed = rec.get("probedCapabilities")
+    if not isinstance(probed, dict):
+        probed = {}
+    probed_values = {
+        key: probed.get(key)
+        for key in ("image", "video", "audio")
+        if isinstance(probed.get(key), bool)
+    }
+    fmt = None
+    if (
+        rec.get("supportsImage") or rec.get("supportsVideo")
+        or rec.get("supportsAudio") or rec.get("extrasChanged") or probed_values
+    ):
+        fmt = _dict_field(props, "inputFormat", label + "inputFormat ")
     if rec.get("supportsImage"):
-        props.setdefault("inputFormat", {})["supportsImage"] = True
-    specs = cfg.setdefault("optionSpecs", {})
+        fmt["supportsImage"] = True
+    if rec.get("supportsVideo"):
+        fmt["supportsVideo"] = True
+    if rec.get("supportsAudio"):
+        fmt["supportsAudio"] = True
+    # 实测结果优先于 /models 的声明，但只改 image/video/audio，不碰 PDF、联网等其他能力。
+    for modality, key in (
+        ("image", "supportsImage"), ("video", "supportsVideo"), ("audio", "supportsAudio"),
+    ):
+        if modality in probed_values:
+            fmt[key] = probed_values[modality]
+    specs = _dict_field(cfg, "optionSpecs", label + "optionSpecs ")
     if reasoning_values:
         # A2-1：整体替换 spec 时必须把旧 spec 的 map 原样带回（非 mapChanged 的保存
         # 不碰 map——否则任何别的行改动都会把该模型已配的映射抹掉）。
@@ -954,9 +1172,11 @@ def _upsert_model_rule(rules: list[dict[str, Any]], provider_id: str, rec: dict[
     # 编辑弹窗写入的扩展字段：输入类型 / 模型能力 / 推理参数映射（map 只能挂在有 values 的档位下）
     if rec.get("extrasChanged"):
         extras = rec.get("extras") or {}
-        fmt = props.setdefault("inputFormat", {})
+        if not isinstance(extras, dict):
+            raise SyncError("模型扩展配置格式异常，未保存")
         fmt["supportsImage"] = bool(extras.get("image"))
         fmt["supportsVideo"] = bool(extras.get("video"))
+        fmt["supportsAudio"] = bool(extras.get("audio"))
         fmt["supportsPdf"] = bool(extras.get("pdf"))
         props["supportsJsonSchemaOutput"] = bool(extras.get("structured"))
         props["supportsNativeWebSearch"] = bool(extras.get("webSearch"))
@@ -979,11 +1199,10 @@ def _upsert_model_rule(rules: list[dict[str, Any]], provider_id: str, rec: dict[
             del rl["map"]
     if rec.get("maxChanged"):
         max_out = rec.get("maxOutputTokens")
-        try:
-            max_val = int(max_out) if max_out not in (None, "") else 0
-        except (TypeError, ValueError):
-            max_val = 0
-        if max_val > 0:
+        max_val = None if max_out in (None, "") else _positive_int_value(max_out)
+        if max_out not in (None, "") and max_val is None:
+            raise SyncError("最大输出必须是正整数")
+        if max_val is not None:
             specs["maxOutputTokens"] = {"max": max_val}
         elif "maxOutputTokens" in specs:
             del specs["maxOutputTokens"]
@@ -1003,15 +1222,11 @@ def _save_provider(
     path: Path = DEFAULT_CONFIG,
     expected_revision: str | None = None,
 ) -> dict[str, Any]:
-    name = name.strip()
-    base_url = base_url.strip()
-    api_key = api_key.strip()
+    name = str(name or "").strip()
     if not name:
         raise SyncError("请填写供应商名称")
-    if not base_url:
-        raise SyncError("请先填写 API 端点")
-    if not api_key:
-        raise SyncError("请先填写 API Key")
+    base_url = validate_base_url(base_url)
+    api_key = validate_api_key(api_key)
     if api_type not in API_TYPES:
         raise SyncError("请选择 API 格式")
     resolved_type = API_TYPES[api_type]
@@ -1072,14 +1287,21 @@ def _save_provider(
         provider["providerName"] = name
         # R4-P1-3 [A-2]：更新既有供应商时保留原 enabled（UI 没有 enabled 编辑，
         # 无条件覆盖会把用户在 ZCode 里禁用的供应商悄悄重新启用）。
-        cfg = provider.setdefault("config", {})
+        cfg = provider.get("config")
+        if cfg is None:
+            cfg = {}
+            provider["config"] = cfg
+        elif not isinstance(cfg, dict):
+            raise SyncError("该供应商的配置结构异常，未保存。请先在 ZCode 中整理")
         cfg.setdefault("group", "standard-personal")
-        cfg.setdefault("access", {}).update({"type": "api-key", "apiKey": api_key})
-        cfg.setdefault("api", {}).update({"type": resolved_type, "baseUrl": base_url.rstrip("/")})
+        access = _dict_field(cfg, "access", "该供应商的 access ")
+        api = _dict_field(cfg, "api", "该供应商的 api ")
+        access.update({"type": "api-key", "apiKey": api_key})
+        api.update({"type": resolved_type, "baseUrl": base_url.rstrip("/")})
         provider_id = str(provider.get("providerId"))
 
     model_ids = [rec["id"] for rec in cleaned]
-    cfg = provider.setdefault("config", {})
+    cfg = provider["config"]
     cfg["personalModelIds"] = model_ids
     cfg["modelOrder"] = list(model_ids)
 
@@ -1107,10 +1329,13 @@ def _save_provider(
 
     if config_revision(load_config(path)) != loaded_revision:
         raise SyncError("保存期间配置发生变化，未写入。请重新读取后重试")
-    backup = backup_config(path)
-    if config_revision(load_config(path)) != loaded_revision:
-        raise SyncError("保存期间配置发生变化，未写入。请重新读取后重试")
-    atomic_write_json(path, data)
+    try:
+        backup = backup_config(path)
+        if config_revision(load_config(path)) != loaded_revision:
+            raise SyncError("保存期间配置发生变化，未写入。请重新读取后重试")
+        atomic_write_json(path, data)
+    except OSError as exc:
+        raise SyncError(f"保存失败，无法写入配置文件：{exc}") from exc
     return {
         "revision": config_revision(data),
         "ok": True,
@@ -1124,5 +1349,8 @@ def _save_provider(
 
 
 def save_provider(*, path: Path = DEFAULT_CONFIG, expected_revision: str | None = None, **kwargs) -> dict[str, Any]:
+    path = Path(path)
+    if not path.is_file():
+        raise SyncError(f"找不到配置文件: {path}")
     with _config_lock(path):
         return _save_provider(path=path, expected_revision=expected_revision, **kwargs)
